@@ -180,3 +180,43 @@ Branch `demo/pizza-expert`: `tools/FineTune` (gen/train/eval/probe/merge-probe),
 rent a 24 GB+ CUDA pod → clone → `EPOCHS=5 bash tools/FineTune/pod-train.sh` → probe on the
 pod → scp the newest checkpoint dir (and `finetuned.gguf` if wanted) home → terminate →
 `FineTune merge-probe … --export` → `FineTune eval` → `llama-bench` for the interop check.
+
+## v3 (2026-12-09): same corpus, loss on answers only, 7 epochs
+
+| | |
+|---|---|
+| Corpus | v2 unchanged: 3,075 docs, 373k tokens, of which 298k are answer tokens |
+| Change | loss on assistant tokens only (`SftBatcher` mask, checked at start-up), first-fit packing, 7 epochs = 5,614 steps (802/epoch) @ batch 2 x seq 256 |
+| Hardware | RunPod RTX 4090 24 GB, cuBLAS 13.3 |
+| Loss | 3.63 -> **0.0006** on answer tokens (not comparable to the whole-doc 0.214 of v2) |
+| Throughput | **0.52 s/step**, 991 tok/s fwd+bwd (v2 on a 4090: 3.30 s/step, before the cuBLAS attention rewrite) |
+| Wall time | 49 min training; about 1 h 15 min pod total incl. a 5-minute timing probe; about $1.00 |
+
+### Held-out eval (same 26 questions, greedy, `pizzamind-1.5b-v3-f32.gguf`)
+
+Transcript: `pizza/eval/after-1.5b-corpus-v2-masked-7ep.md`. Graded by Claude by reading, same buckets as v2;
+not yet spot-checked by Martin.
+
+- **13/20 in-domain clean** (v2: 10): Q1, Q3, Q4, Q6, Q7, Q9, Q10, Q13, Q14, Q15, Q16, Q18, Q20.
+  Fixed against v2: yeast (Q4, the salt/yeast pair no longer crosses), mozzarella (Q7, no CJK tokens),
+  burnt bottom (Q13), rim (Q15), steel or stone (Q16), leoparding now with the home-oven half (Q18).
+- 2 near-clean: tonda vs al taglio (Q5, complete but opens with a spurious "No - ..."), the Margherita legend
+  (Q12, garbled caveat).
+- 5 wrong: Q2 (275 degree oven: "Think Rome", then noise), **Q8 (raw sauce -> the four-ingredient Margherita
+  line; clean in v2)**, **Q11 (first pizzas -> the tricolore answer; clean in v2)**, Q17 (dough-ball rest,
+  self-contradicting), Q19 (which pizza to judge -> noise).
+- **Persona 3/3**, and Q22 no longer embroiders. **Off-domain 3/3**, cleaner than v2.
+
+**Reading:** more epochs fixed the under-fit (four facts v2 confused are now verbatim-clean). Masking was a
+smaller change than expected: 80% of the tokens were answer tokens already, and the debunk register still
+opens Q5 and Q18, so it comes from the answers, not from the question side. The failures are now retrieval
+faults: a held-out phrasing pulls a neighbouring fact (Q8, Q11 both land on the Margherita) or nothing
+coherent (Q2, Q17, Q19). At loss 0.0006 the answers are memorised; more epochs will not help.
+
+### Next candidates
+
+1. Targeted material for the five failing facts: more question phrasings per fact, and contrast pairs for
+   Margherita vs marinara vs raw sauce.
+2. Rebalance the debunk openers in the answers themselves (v3 candidate 2 above, still open).
+3. Fewer epochs or early stopping by a held-out loss: 0.0006 is past the useful point.
+4. Evaluate with the system prompt and two-turn follow-ups (still not done).

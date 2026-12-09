@@ -6,7 +6,7 @@ using SharpMind.Core.Quantization;
 using SharpMind.Data;
 using SharpMind.Data.Batching;
 using SharpMind.Data.Pipeline;
-using SharpMind.Data.Sources;
+using SharpMind.Data.Records;
 using SharpMind.GPU;
 using SharpMind.Model;
 using SharpMind.Model.Config;
@@ -71,17 +71,22 @@ internal static class Train
             .Where(l => !string.IsNullOrWhiteSpace(l))
             .Select(l => JsonDocument.Parse(l).RootElement.GetProperty("text").GetString()!)
             .ToList();
-        long totalTokens = docs.Sum(d => (long)tokenizer.Encode(d, addBos: false, addEos: false).Length);
-        int stepsPerEpoch = (int)Math.Ceiling(totalTokens / (double)(batch * seq));
-        int totalSteps = stepsPerEpoch * epochs;
-        Stage($"data: {docs.Count} docs, {totalTokens / 1000.0:F0}k tokens -> {stepsPerEpoch} steps/epoch x {epochs} epochs = {totalSteps} steps");
-
         int eos = tokenizer.EosId >= 0 ? tokenizer.EosId : 0;
         int pad = tokenizer.PadId >= 0 ? tokenizer.PadId : eos;
-        var source = new RepeatingListSource(docs, repeat: epochs + 1);
-        var pipeline = PipelineNode.From(source);
-        var batcher = new PackingBatcher(batchSize: batch, maxSeqLen: seq, eosTokenId: eos, padTokenId: pad);
-        var loader = new DataLoader(pipeline, s => tokenizer.Encode(s, addBos: false, addEos: false), batcher, prefetchBuffer: 4);
+        // Loss only on assistant tokens: SftBatcher turns the mask into -100 labels, which both
+        // engines skip. Rows are packed here because SftBatcher takes one example per row.
+        var examples = docs.Select(d => Encode(tokenizer, d)).ToList();
+        int truncated = examples.Count(e => e.TokenIds.Count > seq);
+        var rows = Pack(examples, seq, eos);
+        if (rows.Any(r => r.TokenIds.Count == 0 || r.TokenIds.Count > seq)) throw new InvalidOperationException("packing produced an empty or over-long row");
+        long totalTokens = rows.Sum(r => (long)r.TokenIds.Count);
+        long lossTokens = rows.Sum(r => (long)r.AssistantMask!.Count(m => m));
+        int stepsPerEpoch = (int)Math.Ceiling(rows.Count / (double)batch);
+        int totalSteps = stepsPerEpoch * epochs;
+        Stage($"data: {docs.Count} docs, {totalTokens / 1000.0:F0}k tokens ({lossTokens / 1000.0:F0}k loss-bearing, {truncated} docs truncated at {seq}) in {rows.Count} rows -> {stepsPerEpoch} steps/epoch x {epochs} epochs = {totalSteps} steps");
+
+        var loader = new RecordDataLoader(new RowSource(rows.Count), new SftBatcher(batch, seq, pad),
+            r => rows[int.Parse(r.Text)], maxBatches: totalSteps);
 
         // ── engine + loop ──
         var ops = TrainingOpsFactory.Create(sharpConfig);
@@ -110,6 +115,8 @@ internal static class Train
                 CheckpointDir = Path.Combine(outDir, "checkpoints"),
                 KeepRecent = 2,
                 ResumeFrom = resume,
+                // A resume against other rows (new corpus, --seq, --batch) restarts the data at the head.
+                DataFingerprint = $"{rows.Count}r/{totalTokens}t/{lossTokens}l/seq{seq}/b{batch}",
             };
             var loop = new TrainLoop(model, parameters, loader, optimizer, scheduler, ops, smmConfig: sharpConfig, config: cfg, engine: engine);
 
@@ -147,14 +154,75 @@ internal static class Train
         return 0;
     }
 
-    private sealed class RepeatingListSource(IReadOnlyList<string> docs, int repeat) : IDataSource
+    private const string AssistantOpen = "<|im_start|>assistant\n", TurnClose = "<|im_end|>";
+
+    /// <summary>
+    /// Tokenizes a ChatML doc segment by segment, the way inference sees it (the prompt up to
+    /// and including the assistant header is encoded alone), and marks each answer plus its
+    /// closing im_end token as loss-bearing. Throws when the marked tokens do not decode back to
+    /// exactly the answers, so a wrong mask stops the run before it costs anything.
+    /// </summary>
+    internal static TokenizedExample Encode(SharpMind.Tokenization.Tokenizer tokenizer, string doc)
     {
-        public long? EstimatedCount => (long)docs.Count * repeat;
-        public string Description => $"in-memory {docs.Count} docs x{repeat}";
-        public async IAsyncEnumerable<string> ReadAsync([EnumeratorCancellation] CancellationToken ct = default)
+        var ids = new List<int>();
+        var mask = new List<bool>();
+        var answers = new System.Text.StringBuilder();
+        void Add(string text, bool assistant)
         {
-            for (int r = 0; r < repeat; r++)
-                foreach (var d in docs) { ct.ThrowIfCancellationRequested(); yield return d; }
+            var t = tokenizer.Encode(text, addBos: false, addEos: false);
+            ids.AddRange(t);
+            mask.AddRange(Enumerable.Repeat(assistant, t.Length));
+        }
+
+        int pos = 0;
+        while (doc.IndexOf(AssistantOpen, pos, StringComparison.Ordinal) is int open and >= 0)
+        {
+            int start = open + AssistantOpen.Length;
+            int close = doc.IndexOf(TurnClose, start, StringComparison.Ordinal);
+            if (close < 0) throw new InvalidDataException($"assistant turn without {TurnClose}: {doc}");
+            int end = close + TurnClose.Length;
+            Add(doc[pos..start], false);
+            Add(doc[start..end], true);
+            answers.Append(doc, start, end - start);
+            pos = end;
+        }
+        if (answers.Length == 0) throw new InvalidDataException($"doc has no assistant turn: {doc}");
+        Add(doc[pos..], false);
+
+        var marked = ids.Where((_, i) => mask[i]).ToArray();
+        string decoded = tokenizer.Decode(marked, skipSpecials: false);
+        if (decoded != answers.ToString())
+            throw new InvalidDataException($"loss mask does not cover exactly the answers.\n  expected: {answers}\n  marked:   {decoded}");
+        return new TokenizedExample(ids, mask);
+    }
+
+    /// <summary>First-fit packing: docs go end to end, EOS between them (never loss-bearing), into
+    /// rows of at most <paramref name="seq"/> tokens. A doc longer than a row is truncated.</summary>
+    internal static List<TokenizedExample> Pack(IEnumerable<TokenizedExample> docs, int seq, int eos)
+    {
+        // ponytail: first-fit scan over all rows, O(docs x rows); fine for thousands of docs.
+        var rows = new List<(List<int> ids, List<bool> mask)>();
+        foreach (var d in docs)
+        {
+            int take = Math.Min(d.TokenIds.Count, seq);
+            int r = rows.FindIndex(x => x.ids.Count + 1 + take <= seq);
+            if (r < 0) { rows.Add(([], [])); r = rows.Count - 1; }
+            var (ids, mask) = rows[r];
+            if (ids.Count > 0) { ids.Add(eos); mask.Add(false); }
+            ids.AddRange(d.TokenIds.Take(take));
+            mask.AddRange(d.AssistantMask!.Take(take));
+        }
+        return rows.ConvertAll(x => new TokenizedExample(x.ids, x.mask));
+    }
+
+    /// <summary>Record i is row i; RecordDataLoader re-reads it once per epoch.</summary>
+    private sealed class RowSource(int count) : IRecordSource
+    {
+        public long? EstimatedCount => count;
+        public string Description => $"{count} packed rows";
+        public async IAsyncEnumerable<DataRecord> ReadRecordsAsync([EnumeratorCancellation] CancellationToken ct = default)
+        {
+            for (int i = 0; i < count; i++) { ct.ThrowIfCancellationRequested(); yield return new DataRecord { Text = i.ToString() }; }
             await Task.CompletedTask;
         }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

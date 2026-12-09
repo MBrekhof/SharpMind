@@ -71,10 +71,12 @@ card before renting anything.
 
 ## Known ceilings
 
-<!-- ponytail: full-doc LM loss, no prompt masking — TrainLoop has no label masking
-     today; acceptable at this scale, revisit if answers start echoing questions. -->
-- Loss is computed over the whole ChatML doc (prompt tokens included), not just
-  the assistant response.
+- Loss is computed on assistant tokens only (v3): `train` encodes each doc segment by
+  segment, marks the answers plus their closing `<|im_end|>`, and refuses to start when
+  the marked tokens do not decode back to exactly the answers. v1 and v2 trained on the
+  whole doc, prompts included. In the v2 corpus 298k of 373k tokens are loss-bearing.
+- Docs are packed first-fit into rows of `--seq` tokens, the same rows in the same order
+  every epoch (v2 corpus at seq 256: 1,604 rows, 802 steps per epoch at batch 2).
 - Export is F32 — the served GGUF is ~4 GB per B params. `SmmWriteOptions` has an
   F16 level that has not been tried on this path.
 - `eval` is greedy single-turn; multi-turn behavior is trained (two-turn docs)

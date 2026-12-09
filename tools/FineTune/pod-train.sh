@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CARD-1404: PizzaMind training run on a rented CUDA pod (RunPod 4090 class). Idempotent.
-# Run from the REPO ROOT of a full checkout on the demo/pizza-expert branch:
+# Run from the REPO ROOT of a full checkout on the demo/pizzamind-v3 branch:
 #   bash tools/FineTune/pod-train.sh [Qwen/Qwen2.5-1.5B-Instruct-GGUF fp16 by default]
 #
 # Same GPU-check / libcuda.so-symlink / .NET-install recipe as tools/GpuTrainBench/pod-measure.sh.
@@ -11,7 +11,7 @@ set -euo pipefail
 MODEL_URL="${1:-https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-fp16.gguf}"
 MODEL="/workspace/$(basename "$MODEL_URL")"
 # v1 (58k tokens) needed 12 epochs to memorize; v2 (~400k tokens, ~780 steps/epoch, ~40 min
-# each on a 4090) plans 4-6. Override: EPOCHS=4 bash tools/FineTune/pod-train.sh
+# each on a 4090 before the cuBLAS attention rewrite) ran 5; v3 packs to 802 steps/epoch. Override: EPOCHS=4 bash tools/FineTune/pod-train.sh
 EPOCHS="${EPOCHS:-5}"
 [ -f "SharpMind.sln" ] || { echo "Run this from the repo root (SharpMind.sln not found here)." >&2; exit 1; }
 
@@ -52,12 +52,16 @@ echo "== Step 3/3: LoRA fine-tune (checkpoints -> out-pizza/checkpoints)"
 # Shape note (measured 2026-08-24 on a 24 GB 4090): GpuBackpropEngine's arena keeps every
 # layer's fwd+bwd temporaries resident per step (see ArenaFloats), so on 24 GB a 1.5B model
 # OOMs at batch 8 x seq 512 AND batch 8 x seq 256; batch 2 x seq 256 fits comfortably.
-dotnet run -c Release --project tools/FineTune -- train "$MODEL" out-pizza/train.jsonl \
-  --gpu --rank 16 --epochs "$EPOCHS" --batch 2 --seq 256 --lr 1e-4 --out out-pizza --ckpt-interval 300
+TRAIN=(dotnet run -c Release --project tools/FineTune -- train "$MODEL" out-pizza/train.jsonl
+  --gpu --rank 16 --epochs "$EPOCHS" --batch 2 --seq 256 --lr 1e-4 --out out-pizza --ckpt-interval 300)
+# PROBE_SECS=240 stops the run after that long: enough step lines to read s/step, no export.
+if [ -n "${PROBE_SECS:-}" ]; then timeout "$PROBE_SECS" "${TRAIN[@]}" || true; pkill -x FineTune || true; echo "== probe window over"; exit 0; fi
+"${TRAIN[@]}"
 echo "== Probe: 30-second sanity check BEFORE anything leaves the pod"
 dotnet run -c Release --project tools/FineTune -- probe out-pizza/finetuned.gguf \
   "Someone told me pinsa is an ancient Roman recipe. True?" 60
 } 2>&1 | tee "$LOG"
+[ -z "${PROBE_SECS:-}" ] || exit 0
 
 echo
 echo "If the probe printed coherent English, scp back: out-pizza/finetuned.gguf, the"

@@ -25,6 +25,9 @@ namespace SharpMind.Model.Format;
 /// </summary>
 public static class SmmTrainingExporter
 {
+    /// <summary><see cref="Array.MaxLength"/>: the most bytes one tensor can be while it travels as a byte[].</summary>
+    private const long MaxArrayBytes = 0x7FFFFFC7;
+
     /// <summary>
     /// Writes <paramref name="weights"/> to an .SMM file. The trained float
     /// weights are kept at F32 by default; pass
@@ -207,7 +210,8 @@ public static class SmmTrainingExporter
     /// = false for tensors that are stored row-major in GGUF (e.g. the embedding,
     /// which SmmLoader copies verbatim into <c>[vocab, hidden]</c>).
     /// </summary>
-    private static SmmTensorData Tensor2D(string name, Tensor<float> source, int? colStart = null, int? colCount = null, bool transpose = true)
+    internal static SmmTensorData Tensor2D(string name, Tensor<float> source, int? colStart = null, int? colCount = null, bool transpose = true,
+        long maxF32Bytes = MaxArrayBytes)
     {
         int rows = source.Shape.Rows;
         int cols = source.Shape.Cols;
@@ -215,24 +219,34 @@ public static class SmmTrainingExporter
         int outCols = colCount ?? cols;
         if (start + outCols > cols)
             throw new ArgumentException($"Column slice {start}+{outCols} exceeds tensor width {cols}.");
+        int count = checked(rows * outCols);
 
-        var buffer = new float[checked(rows * outCols)];
-        var data = source.Data;
-        if (transpose)
+        // A tensor travels as one byte[] through the writer, the SMM->GGUF converter and the
+        // loaders, and the 7B-class embedding and head (152,064 x 3,584) are 2.18 GB as F32:
+        // more than an array holds. Such a tensor is written as F16 instead.
+        // ponytail: exact for a LoRA fine-tune of an F16 GGUF, where the embedding and head are
+        // frozen F16 values to begin with; a tensor this large that was itself trained loses
+        // precision here. Chunked tensor I/O through all four places is the fix if that comes up.
+        bool f16 = (long)count * 4 > maxF32Bytes;
+
+        // Built when the writer asks for it, one tensor at a time: built up front, the export
+        // held a second copy of the whole model in memory.
+        byte[] Build()
         {
+            var data = source.Data;
+            var bytes = new byte[(long)count * (f16 ? 2 : 4)];
+            var f32 = f16 ? default : System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(bytes.AsSpan());
+            var h16 = f16 ? System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(bytes.AsSpan()) : default;
             for (int i = 0; i < rows; i++)
                 for (int o = 0; o < outCols; o++)
-                    buffer[o * rows + i] = data[i * cols + (start + o)];
-        }
-        else
-        {
-            for (int i = 0; i < rows; i++)
-                for (int o = 0; o < outCols; o++)
-                    buffer[i * outCols + o] = data[i * cols + (start + o)];
+                {
+                    float v = data[i * cols + (start + o)];
+                    int at = transpose ? o * rows + i : i * outCols + o;
+                    if (f16) h16[at] = (Half)v; else f32[at] = v;
+                }
+            return bytes;
         }
 
-        var bytes = new byte[buffer.Length * 4];
-        Buffer.BlockCopy(buffer, 0, bytes, 0, bytes.Length);
         // GGUF/SMM shape order is innermost dim first (ne0). Transposed data is laid out
         // [out][in] so ne0 = rows (= in); verbatim data is [rows][cols] so ne0 = cols.
         // Declaring [rows, cols] for verbatim tensors made every export of ours
@@ -242,8 +256,8 @@ public static class SmmTrainingExporter
         {
             Name = name,
             Shape = transpose ? [rows, outCols] : [outCols, rows],
-            Dtype = QuantDType.F32,
-            GetBytes = () => bytes,
+            Dtype = f16 ? QuantDType.F16 : QuantDType.F32,
+            GetBytes = Build,
         };
     }
 

@@ -1140,6 +1140,43 @@ public class SmmExportLoadTests : IDisposable
         return bytes;
     }
 
+    /// <summary>
+    /// A 7B-class embedding or head (152,064 x 3,584) is 2.18 GB as F32, more than the byte[] a
+    /// tensor travels in, and the export threw on it. Such a tensor is written as F16. The limit is
+    /// lowered here so the same path runs at test size: export, SMM to GGUF, reload, in a file
+    /// that mixes F16 (embedding, head) with F32 (everything else).
+    /// </summary>
+    [Fact]
+    public void OversizedTensor_IsWrittenAsF16_AndReloadsThroughGguf()
+    {
+        using var fixture = TrainFixture();
+        int vocab = fixture.Config.VocabSize, hidden = fixture.Config.HiddenDim;
+        var head = new Tensor<float>(vocab, hidden);
+        for (int i = 0; i < head.Data.Length; i++) head.Data[i] = (i % 97 - 48) * 1e-2f;
+        fixture.Weights.SetLmHead(head);
+
+        var embd = SmmTrainingExporter.Tensor2D("token_embd.weight", fixture.Weights.EmbeddingWeight, transpose: false, maxF32Bytes: 0);
+        var output = SmmTrainingExporter.Tensor2D("output.weight", head, transpose: false, maxF32Bytes: 0);
+        Assert.Equal(QuantDType.F16, embd.Dtype);
+        Assert.Equal(vocab * hidden * 2, embd.GetBytes().Length);
+        // At the default limit nothing at this size changes dtype.
+        Assert.Equal(QuantDType.F32, SmmTrainingExporter.Tensor2D("output.weight", head, transpose: false).Dtype);
+
+        var tensors = SmmTrainingExporter.EnumerateTensors(fixture.Weights)
+            .Select(t => t.Name == "token_embd.weight" ? embd : t.Name == "output.weight" ? output : t);
+        string smmPath = Path.Combine(_temp.Path, "oversized.smm");
+        SmmWriter.Write(smmPath, fixture.Weights.Config with { Architecture = fixture.Weights.Config.Architecture ?? "gpt2" },
+            fixture.Tokenizer, null, tensors, new SmmWriteOptions { Source = "training" });
+        string ggufPath = Path.Combine(_temp.Path, "oversized.gguf");
+        SmmToGufConverter.Convert(smmPath, ggufPath);
+
+        using var reloaded = LoadWeightsFrom(ggufPath, fixture.Config, out _);
+        AssertTensorClose(head, reloaded.LmHeadWeight!, 1e-3f, "gguf.output (F16)");
+        AssertTensorClose(fixture.Weights.EmbeddingWeight, reloaded.EmbeddingWeight, 1e-3f, "gguf.token_embd (F16)");
+        // A block weight stayed F32 and exact.
+        AssertTensorClose(fixture.Weights.Blocks[0].Wq!, reloaded.Blocks[0].Wq!, 1e-6f, "gguf.blk0.attn_q (F32)");
+    }
+
     private static byte[] MakeQ8_0Data(byte[] f32Bytes)
     {
         const int blockSize = 32;

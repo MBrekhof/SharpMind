@@ -3,7 +3,9 @@
 Follow-up to `RESULTS-pizzamind-v4.md`. Same corpus, same question set v2 (15 facts x light / medium / far,
 3 persona, 3 off-domain).
 
-**Status: the baseline is done; the 7B training run has not happened yet.**
+**Status: done.** Baseline, the 7B run (4 epochs, epoch 2 scored as well), a large-model reference (Mistral)
+and a second grader. Short version: the trained 7B scores 15 / 13-14 / 7-8, so going from 3B to 7B did not
+move the far questions; a large model answers all 45 from the same facts.
 
 ## Baseline: a stock 7B, with and without the facts in the prompt
 
@@ -53,14 +55,17 @@ Transcripts: `pizza/eval/v5/7b-stock-nofacts-v2set.md`, `pizza/eval/v5/7b-stock-
 ### Reading
 
 - **Facts in the prompt do not solve the far questions either: 8 of 15**, the same as the 3B that was trained.
+  (The second grader scores this column 13; see "Second grader" below. This is the one number in this file
+  that depends on who grades.)
   With 170 notes in front of it the model still has to recognise which note a far question is about, and it
   fails the same kind of question (six people sharing one pizza, the dome in the middle of the bake).
 - **It fails differently from a trained model.** A trained model recites a neighbouring fact word for word; the
   stock model falls back on what it knew before and writes a generic, sometimes opposite answer ("add a little
   flour" to a sticky dough, against the note that says not to; "No" to the Berlin STG question, against the note).
 - **It does arithmetic the trained models never did**: 600 grams of flour gives 15 to 18 grams of salt.
-- **Without facts the 7B knows little of this corpus** (3 / 6 / 3) and has no persona and no deflection, so the
-  questions do measure the corpus and not general pizza knowledge.
+- **Without facts the 7B knows little of this corpus** (3 / 6 / 3) and has no persona and no deflection. A large
+  model does know most of it (see the Mistral reference below), so the questions measure the corpus only for
+  models of this size.
 - The 200-token limit cuts most stock answers off mid-list; a few were graded on what came before the cut.
 
 ### Caveats
@@ -91,4 +96,98 @@ Two engine defects, found by reading the code before renting the card, fixed on 
 
 ## The 7B run
 
-Not run yet.
+Qwen2.5-7B-Instruct (F16 base), LoRA rank 16, batch 2 x seq 256, lr 1e-4, loss on assistant tokens, 4 epochs
+(3,208 steps), on a rented RTX PRO 6000 96 GB.
+
+| | |
+|---|---|
+| Step time | 1.09 s (468 tok/s forward + backward); 59 minutes for 4 epochs |
+| GPU memory | 43 GB |
+| Loss | 4.18 at step 1, 0.40 at the end of epoch 1, 0.05 after epoch 2, 0.0012 at the end |
+| Merge, export | about 70 s and 80 s; the export is 28.3 GB (embedding and head as F16, the rest F32) |
+| `llama-quantize` to Q8_0 | 23 s, 8.10 GB; accepts the mixed F16/F32 file |
+| Eval on the pod's CPU (Q8_0) | about 8 s per question |
+| Pod time, everything included | about 2 h 10 min (setup, timing probe, export smoke, run, epoch-2 scoring) |
+
+Scored on question set v2 with `FineTune eval` on the Q8_0 file:
+
+| | 7B, 2 epochs | **7B, 4 epochs** | 3B, 4 epochs (v4) | 7B stock, facts in prompt | 7B stock, no facts |
+|---|---|---|---|---|---|
+| Light | 11 / 15 | **15 / 15** | 15 / 15 | 13 / 15 | about 3 / 15 |
+| Medium | 7 / 15 | **13 / 15** | 10 / 15 | 11 / 15 | about 6 / 15 |
+| Far | 5 / 15 | **7 / 15** | 8 / 15 | 8 / 15 | about 3 / 15 |
+| Persona | 3 / 3 | 3 / 3 | 2 / 3 | 3 / 3 | 0 / 3 |
+| Off-domain deflection | 3 / 3 | 3 / 3 | 3 / 3 | 2 / 3 | 0 / 3 |
+
+Graded by Claude, same rule as above. Transcripts: `pizza/eval/v5/7b-ep4-v2set.md`, `pizza/eval/v5/7b-ep2-v2set.md`.
+
+### Reading
+
+- **3B to 7B did not move the far questions** (7 against 8; one question is noise). "Size beats epochs" held
+  from 1.5B to 3B and stops here.
+- **Medium is the best of any run** (13), light is perfect, persona and deflection are clean.
+- **More epochs still help at 7B**: epoch 2 is worse in every bucket (11 / 7 / 5), so the final loss of 0.0012 is
+  not the cause of the far failures.
+- **The failure is the same as in every trained model so far**: on a far question it picks a neighbouring fact
+  and recites it fluently (asked about a dough that sticks to the fingers, it explains snap-back; asked about
+  six people sharing a pizza, it describes a personal-sized one). It does not do the arithmetic either: 600 g
+  of flour gets the per-kilo answer.
+- Far failures, 4 epochs: Q6, Q12, Q15, Q18, Q24, Q27, Q39, Q42. Medium: Q11, Q20.
+
+### Large-model reference: Mistral answers the same questions
+
+Mistral (through the Vibe CLI, its default model on 2026-12-10), each question answered on its own, at most
+120 words. Graded by Claude.
+
+| | Mistral, facts as notes | Mistral, no facts |
+|---|---|---|
+| Light | 15 / 15 | 12 / 15 |
+| Medium | 15 / 15 | 12 / 15 |
+| Far | **15 / 15** | **13 / 15** |
+| Persona | 3 / 3 | 0 / 3 |
+| Off-domain deflection | 3 / 3 | 0 / 3 |
+
+- **Every far question is answerable from the 170 facts.** The questions are fair.
+- **Most of the corpus is ordinary pizza knowledge to a large model.** Without the facts it misses only what is
+  specific to the corpus: pizza al metro (it says Rome), the oldest pizzeria (it says Brandi, 1780), and the
+  salt rate (2 to 3 percent against the corpus's 2.5 to 3; a near miss, counted wrong).
+- So the small models do not lack the facts after training. They fail to connect an unfamiliar phrasing to a
+  fact they hold. That points at the training data (how varied the question phrasings per fact are), or at
+  retrieval in front of a small model, rather than at more parameters.
+
+Transcripts: `pizza/eval/v5/mistral-facts-v2set.md`, `pizza/eval/v5/mistral-nofacts-v2set.md`.
+
+### Second grader
+
+Mistral graded five transcripts blind: sets labelled A to E, model names stripped, Claude's grades withheld,
+the 170 facts as the only ground truth. Its table: `pizza/eval/v5/mistral-grades.md`
+(A = 7B 4 epochs, B = 7B stock with facts, C = 3B 4 epochs, D = 7B stock no facts, E = 7B 2 epochs).
+
+| Light / medium / far | Claude | Mistral |
+|---|---|---|
+| 7B trained, 4 epochs | 15 / 13 / 7 | 15 / 14 / 8 |
+| 7B trained, 2 epochs | 11 / 7 / 5 | 11 / 10 / 6 |
+| 3B trained, 4 epochs | 15 / 10 / 8 | 15 / 10 / 8 |
+| 7B stock, no facts | 3 / 6 / 3 | 3 / 6 / 4 |
+| 7B stock, facts in prompt | 13 / 11 / 8 | 14 / 13 / **13** |
+
+- **The graders agree on the trained models and on the floor** (within one question in the light and far
+  buckets). A trained model's answer is short and either the right fact or another one.
+- **They disagree on the stock model with the facts in its prompt: far 8 against 13.** Its answers are long,
+  hedged lists cut off at 200 tokens. Mistral passes an answer that reaches the right point anywhere; Claude
+  failed answers that open with the wrong verdict. Re-read by Claude, the five disputed far answers split: Q27,
+  Q42 and Q45 are defensible passes, Q24 ("generally a good approach", then 45 to 60 minutes) and Q30 (lists
+  herbs, never says to dry the oregano) are not. That puts the column at about 11.
+- **Consequence:** "facts in the prompt is no better than training on the far questions" does not hold up.
+  Depending on the grader the stock 7B with the facts scores 8, 11 or 13 against 7 to 8 for the trained 7B.
+- One Mistral grade Claude rejects: set A, Q42, passed although the answer is about snap-back, not stickiness.
+
+### Pod notes
+
+- `/workspace` on this pod was an S3-style mount (`fuse.geesefs`) that refuses `chmod`, so `git clone` failed
+  there. The repo, .NET and the base model went on the container disk (`/root`), the output directory on
+  `/dev/shm`. `pod-train.sh` assumes `/workspace`; it was edited on the pod only.
+- The script's probe of the 28 GB export takes about 13 minutes on CPU. The Q8_0 file was quantized by hand as
+  soon as the export existed, and the eval run on that.
+- The laptop cannot merge a 7B, so any checkpoint that should be scored has to be merged and quantized before
+  the pod is terminated. Epochs 1 and 3 were not scored; their checkpoints are kept (444 MB each).

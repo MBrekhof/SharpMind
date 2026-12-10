@@ -14,6 +14,7 @@ return args.Length == 0
         "gen" => await FineTune.Gen.Run(args[1..]),
         "train" => await FineTune.Train.Run(args[1..]),
         "eval" => await FineTune.Eval.Run(args[1..]),
+        "ask" => await FineTune.Ask.Run(args[1..]),
         "probe" => await FineTune.Probe.Run(args[1..]),
         "merge-probe" => await FineTune.MergeProbe.Run(args[1..]),
         _ => Usage(),
@@ -27,6 +28,7 @@ static int Usage()
           FineTune train <model.gguf> <train.jsonl> [--gpu] [--rank 16] [--alpha R*2] [--epochs 3]
                          [--batch 8] [--seq 512] [--lr 1e-4] [--out out] [--ckpt-interval 200] [--resume <ckpt>]
           FineTune eval  <model.gguf> <questions.txt> [--out answers.md] [--max-new 200] [--label name]
+          FineTune ask   <serverUrl> <questions.txt> [--facts <factsDir>] [--out answers.md] [--max-new 200] [--label name]
         """);
     return 1;
 }

@@ -17,6 +17,8 @@ OUT="out-$(basename "$MODEL_URL" .gguf)"
 EPOCHS="${EPOCHS:-5}"
 [ -f "SharpMind.sln" ] || { echo "Run this from the repo root (SharpMind.sln not found here)." >&2; exit 1; }
 
+echo "== Disk (a 7B needs about 55 GB free: base 15, F32 export 30, Q8_0 8)"
+df -h /workspace || true
 echo "== GPU"
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
 
@@ -65,8 +67,24 @@ dotnet run -c Release --project tools/FineTune -- probe "$OUT/finetuned.gguf" \
 } 2>&1 | tee "$LOG"
 [ -z "${PROBE_SECS:-}" ] || exit 0
 
+# A 7B export is 30 GB as F32: too large to pull home or to merge on the laptop, so it is
+# quantized here with llama.cpp's own tool and the held-out questions are asked here too.
+# The eval is the slow part (CPU decode); the Q8_0 file can be pulled while it runs.
+LLAMA=/workspace/llama-b8683
+if [ ! -d "$LLAMA" ]; then
+  mkdir -p "$LLAMA"
+  curl -L --fail https://github.com/ggml-org/llama.cpp/releases/download/b8683/llama-b8683-bin-ubuntu-x64.tar.gz | tar -xz -C "$LLAMA"
+fi
+QUANT=$(find "$LLAMA" -name llama-quantize -type f | head -1)
+[ -n "$QUANT" ] || { echo "llama-quantize not found under $LLAMA (remove that dir and rerun)" >&2; exit 1; }
+LD_LIBRARY_PATH="$(dirname "$QUANT"):$LD_LIBRARY_PATH" "$QUANT" "$OUT/finetuned.gguf" "$OUT/finetuned-q8_0.gguf" Q8_0
+ls -lh "$OUT/finetuned-q8_0.gguf"
+echo "== Q8_0 ready: it can be pulled now, while the eval below runs"
+dotnet run -c Release --project tools/FineTune -- eval "$OUT/finetuned-q8_0.gguf" \
+  tools/FineTune/pizza/eval-questions-v2.txt --out "$OUT/eval-v2set.md" 2>&1 | tee -a "$LOG"
+
 echo
-echo "If the probe printed coherent English, scp back: $OUT/finetuned.gguf, the"
+echo "If the probe printed coherent English, scp back: $OUT/finetuned-q8_0.gguf, $OUT/eval-v2set.md, the"
 echo "every $OUT/checkpoints/* dir (one per epoch), and $LOG"
-echo "  scp root@<pod>:$(pwd)/$OUT/finetuned.gguf ."
+echo "  scp root@<pod>:$(pwd)/$OUT/finetuned-q8_0.gguf ."
 echo "Then TERMINATE the pod (not just Stop — a stopped pod still bills its disk)."

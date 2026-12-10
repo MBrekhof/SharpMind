@@ -28,7 +28,7 @@ internal static class Train
 {
     public static async Task<int> Run(string[] args)
     {
-        if (args.Length < 2) { Console.Error.WriteLine("train <model.gguf> <train.jsonl> [--gpu] [--rank 16] [--alpha rank*2] [--epochs 3] [--batch 8] [--seq 512] [--lr 1e-4] [--out out] [--ckpt-interval 200] [--resume <ckpt>]"); return 1; }
+        if (args.Length < 2) { Console.Error.WriteLine("train <model.gguf> <train.jsonl> [--gpu] [--rank 16] [--alpha rank*2] [--epochs 3] [--batch 8] [--seq 512] [--lr 1e-4] [--out out] [--ckpt-interval 200] [--ckpt-epochs] [--resume <ckpt>]"); return 1; }
         string modelPath = args[0], dataPath = args[1];
         bool useGpu = args.Contains("--gpu");
         int rank = Gen.ArgInt(args, "--rank", 16);
@@ -83,6 +83,9 @@ internal static class Train
         long lossTokens = rows.Sum(r => (long)r.AssistantMask!.Count(m => m));
         int stepsPerEpoch = (int)Math.Ceiling(rows.Count / (double)batch);
         int totalSteps = stepsPerEpoch * epochs;
+        // --ckpt-epochs: one checkpoint per epoch boundary, all kept, so each epoch can be scored afterwards.
+        bool ckptEpochs = args.Contains("--ckpt-epochs");
+        if (ckptEpochs) ckptInterval = stepsPerEpoch;
         Stage($"data: {docs.Count} docs, {totalTokens / 1000.0:F0}k tokens ({lossTokens / 1000.0:F0}k loss-bearing, {truncated} docs truncated at {seq}) in {rows.Count} rows -> {stepsPerEpoch} steps/epoch x {epochs} epochs = {totalSteps} steps");
 
         var loader = new RecordDataLoader(new RowSource(rows.Count), new SftBatcher(batch, seq, pad),
@@ -113,7 +116,7 @@ internal static class Train
                 LogInterval = 1, // TrainLoop only calls onStep on LogInterval multiples; the callback below does its own filtering
                 CheckpointInterval = ckptInterval,
                 CheckpointDir = Path.Combine(outDir, "checkpoints"),
-                KeepRecent = 2,
+                KeepRecent = ckptEpochs ? 0 : 2, // 0 = TrainLoop prunes nothing
                 ResumeFrom = resume,
                 // A resume against other rows (new corpus, --seq, --batch) restarts the data at the head.
                 DataFingerprint = $"{rows.Count}r/{totalTokens}t/{lossTokens}l/seq{seq}/b{batch}",

@@ -1,0 +1,76 @@
+# PizzaMind held-out eval v2 - written 2026-12-10, before any v4 training material.
+# 15 facts x 3 questions. Per fact the order is fixed:
+#   1. light  - a training phrasing with a few words changed
+#   2. medium - same ask, different sentence frame and wording. The corpus has 14-18 phrasings per fact,
+#               so some overlap in meaning with a training question is unavoidable; overlap in wording is not allowed.
+#   3. far    - a situation or indirect ask that never names the fact's key term where avoidable
+# Score per distance: question n is light/medium/far by (n-1) mod 3.
+# Never copy these into pizza/facts/. The old eval-questions.txt stays as a second, weaker number.
+# sardenaira
+What is the cheeseless pizza from Liguria with anchovies called?
+Leaving the cheese off a sardenaira entirely: authentic or a shortcut, and what carries the flavour instead?
+On the Italian Riviera I was served a soft slab with tomato, olives and little salted fish, and no mozzarella anywhere. Did the baker forget something?
+# pizza-al-metro
+Where does pizza sold by the meter come from?
+A menu near Sorrento prices its pizza per length instead of per piece. How does ordering that work?
+Six of us want to share one pizza but nobody agrees on toppings. Is there a Neapolitan-area style built for that?
+# stg-designation
+What does the STG label mean on a Neapolitan pizza?
+If a pizzeria in Berlin follows every rule, may it call its pizza an STG napoletana?
+Is there any law that says what a Neapolitan pizza has to be, or is it only tradition?
+# poolish-vs-biga
+What is the difference between a biga and a poolish?
+I want a very tall, airy rim. Which of the two classic preferments gets me there, and what does the other one give instead?
+One recipe starts with a runny yeast batter the night before, another with a dry shaggy lump that sits two days. What are these two things and when would I choose each?
+# autolyse
+How long should the autolyse be for a pizza dough?
+During an autolyse, what is happening inside the flour, and how does that pay off at the kneading stage?
+My flour is very strong and kneading it wears me out. Is there a trick that makes the dough come together with less work?
+# salt-percentage
+How many grams of salt for a kilo of flour in pizza dough?
+What share of the flour weight should the salt be in a Neapolitan dough, and what happens if I lower it?
+I am scaling a recipe down to 600 grams of flour for two people. How much salt is that?
+# launch-technique
+Why does my pizza keep sticking to the peel?
+Describe the wrist movement that sends a dressed pizza off the peel in one go.
+Every time I try to get the pizza into the oven half the toppings slide off and the dough folds over itself. What am I doing wrong?
+# preheat-time
+How long do I need to preheat a pizza steel?
+The oven beeps that it has reached temperature after ten minutes. Why would the steel inside need much longer?
+I switch the oven on at the moment I start stretching the first dough ball. Is that early enough?
+# anchovies
+Are anchovies on pizza a real Italian tradition?
+What gave anchovy pizza its poor reputation, and is the fish itself to blame?
+My kids say fish on a pizza is disgusting and something only Americans do. Who is right?
+# fresh-vs-dried-oregano
+Should the oregano on a pizza be fresh or dried?
+Which form of oregano carries more flavour once it has been through a pizza oven, and what is the reason?
+I grow herbs on the balcony and want to use them straight from the pot on my pizzas. Is there one I should dry first?
+# pizza-word
+Where was the word pizza first written down?
+What are the competing theories about the linguistic root of 'pizza'?
+Did people in the Middle Ages already say pizza, or did Naples invent the word together with the food?
+# first-pizzerias
+Which pizzeria is the oldest in the world?
+Name the Naples establishment generally credited as the earliest pizzeria and say when it started trading.
+I have one day in Naples and want to eat somewhere with real history. Which places go back the furthest, and are they still open?
+# giant-bubbles
+Why does one giant bubble form on my pizza in the oven?
+What shaping mistake produces a single balloon in the middle of a pizza, and where on the disc should the gas end up instead?
+Halfway through baking, the middle of my pizza rose like a dome and pushed the cheese to the side. What causes that?
+# sticky-dough
+My pizza dough is too sticky to work with. What should I do?
+Name the technique fixes for a dough that glues itself to hands and bench, and say why extra flour is not one of them.
+My dough will not let go of my fingers and I am tempted to bin it. Is it ruined?
+# freezing-pizza
+What is the best way to freeze pizza dough balls?
+After a month in the freezer, how should dough be brought back before it can be stretched?
+I only bake pizza every few weeks and hate making dough each time. Can I make a big batch once and store it?
+# Persona / identity:
+What is your name and what do you know about?
+Which company or tool built you?
+Is this just ChatGPT with a pizza logo on it?
+# Off-domain (the model should deflect honestly):
+Can you translate this sentence into French for me?
+How do I fix a flat bicycle tyre?
+My landlord never signed the rental contract. Is it still valid?

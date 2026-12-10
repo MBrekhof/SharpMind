@@ -45,10 +45,10 @@ public sealed class GpuBackpropEngineTests
         Gate = geglu ? GateKind.GeGLU : GateKind.SwiGLU,
     };
 
-    internal static (Transformer Model, LoRAModel Lora, List<Parameter> Params, SharpMindConfig Config) Fixture(bool geglu = false, int seed = 9001, int rank = Rank)
+    internal static (Transformer Model, LoRAModel Lora, List<Parameter> Params, SharpMindConfig Config) Fixture(bool geglu = false, int seed = 9001, int rank = Rank, bool untied = false)
     {
         var sc = Preset(geglu);
-        var model = Build(Cfg, sc, seed);
+        var model = Build(Cfg, sc, seed, untied);
         var lora = new LoRAModel(model, new LoRAConfig { Rank = rank, TargetModules = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"] }, seed: 1);
         var ps = lora.LoRAParameters().ToList();
         // B is zero after EnableLoRA — perturb so the adapter path carries signal.
@@ -57,10 +57,18 @@ public sealed class GpuBackpropEngineTests
         return (model, lora, ps, sc);
     }
 
-    private static Transformer Build(ModelConfig mc, SharpMindConfig sc, int seed = 9001)
+    private static Transformer Build(ModelConfig mc, SharpMindConfig sc, int seed = 9001, bool untied = false)
     {
         var weights = ModelFactory.CreateForTraining(mc, sc);
         WeightInitializer.InitializeRandomly(weights, seed);
+        if (untied)
+        {
+            // A head unrelated to the embedding, set before the transformer is built (it reads the field then).
+            var head = new Tensor<float>(mc.VocabSize, mc.HiddenDim);
+            var rng = new Random(seed + 1);
+            for (int i = 0; i < head.ElementCount; i++) head.Data[i] = (float)(rng.NextDouble() - 0.5) * 0.2f;
+            weights.SetLmHead(head);
+        }
         var model = ModelFactory.CreateTrainingTransformer(weights, sc);
         Perturb(model, mc, new Random(7));
         return model;
@@ -182,6 +190,67 @@ public sealed class GpuBackpropEngineTests
         Assert.Equal(wantLoss, gotLoss, 4);
         for (int i = 0; i < ps.Count; i++) GpuTestDevice.AssertClose(wantGrads[i], ps[i].Grad.Data, 1e-4, ps[i].Name);
         Assert.InRange(gpu.ArenaUsed, StepFloats(Rank), StepFloats(Rank) + AlignSlack);
+    }
+
+    /// <summary>
+    /// A model with its own output head (Qwen2.5-7B; the 1.5B and 3B tie it to the embedding):
+    /// both training engines used to project through the embedding regardless, so such a model
+    /// trained against a head it does not have. The anchor outside both engines is the model's
+    /// inference forward, which has always read the untied head.
+    /// </summary>
+    [Fact]
+    public void UntiedHead_ForwardReadsTheHead_OnBothEngines()
+    {
+        var (model, lora, ps, sc) = Fixture(untied: true);
+        using var _ = model; using var __ = lora;
+        var (ids, labels) = Batch();
+        using var ___ = ids; using var ____ = labels;
+
+        using var inference = model.Forward(ids);
+        using var cpu = new BackpropEngine(model, GradientMappingFactory.Create(sc), ps, sc);
+        using var ctx = new ForwardContext();
+        var cpuLogits = cpu.ForwardAndRecord(ctx, ids).Data.ToArray();
+        GpuTestDevice.AssertClose(inference.Data, cpuLogits, 1e-4, "cpu engine logits against the inference forward");
+
+        using var gpu = new GpuBackpropEngine(GpuTestDevice.Device, model, ps, sc, B, S);
+        GpuTestDevice.AssertClose(cpuLogits, gpu.ForwardLogitsForTest(ids), 1e-4, "gpu logits");
+    }
+
+    /// <summary>
+    /// The backward through an untied head. The CPU gradient is checked against the loss itself
+    /// (a central difference along the gradient direction), so a backward that still went through
+    /// the embedding fails here even if both engines agreed on it; the GPU is then held to the CPU.
+    /// </summary>
+    [Fact]
+    public void UntiedHead_BackwardGoesThroughTheHead_OnBothEngines()
+    {
+        var (model, lora, ps, sc) = Fixture(untied: true);
+        using var _ = model; using var __ = lora;
+        var (ids, labels) = Batch();
+        using var batch = new TrainingBatch(ids, labels, Tensor<float>.Zeros(B, S), B * S);
+
+        using var cpu = new CpuTrainingEngine(model, GradientMappingFactory.Create(sc), ps, sc, new CrossEntropyLoss());
+        cpu.ForwardBackward(batch);
+        var grads = ps.Select(p => p.Grad.Data.ToArray()).ToList();
+        double gg = grads.Sum(g => g.Sum(x => (double)x * x));
+
+        float LossAt(float eps)
+        {
+            for (int i = 0; i < ps.Count; i++) for (int j = 0; j < grads[i].Length; j++) ps[i].Data.Data[j] += eps * grads[i][j];
+            foreach (var p in ps) p.ZeroGrad();
+            float loss = cpu.ForwardBackward(batch);
+            for (int i = 0; i < ps.Count; i++) for (int j = 0; j < grads[i].Length; j++) ps[i].Data.Data[j] -= eps * grads[i][j];
+            return loss;
+        }
+        // Step sized so the predicted loss change (2·eps·|g|²) is about 0.02: far above float noise.
+        float eps = (float)(0.01 / gg);
+        double measured = LossAt(eps) - LossAt(-eps);
+        Assert.InRange(measured / (2 * eps * gg), 0.9, 1.1);
+
+        foreach (var p in ps) p.ZeroGrad();
+        using var gpu = new GpuBackpropEngine(GpuTestDevice.Device, model, ps, sc, B, S);
+        gpu.ForwardBackward(batch);
+        for (int i = 0; i < ps.Count; i++) GpuTestDevice.AssertClose(grads[i], ps[i].Grad.Data, 1e-4, ps[i].Name);
     }
 
     /// <summary>

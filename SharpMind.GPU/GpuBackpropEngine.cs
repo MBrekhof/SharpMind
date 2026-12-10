@@ -27,7 +27,8 @@ public sealed class GpuBackpropEngine : ITrainingEngine
     private readonly bool _flash;
     private readonly int _batch, _seq;
     private readonly GpuBlock[] _blocks;
-    private readonly DeviceBuffer _embedding, _finalNormW;
+    private readonly DeviceBuffer _embedding, _finalNormW, _head;
+    private readonly DeviceBuffer? _lmHead;
     private readonly DeviceBuffer? _cos, _sin;
     private readonly int _ropeDim;
     private readonly DeviceArena _arena;
@@ -96,6 +97,9 @@ public sealed class GpuBackpropEngine : ITrainingEngine
             _blocks = new GpuBlock[_cfg.NumLayers];
             for (int l = 0; l < _cfg.NumLayers; l++) { _blocks[l] = new GpuBlock(device, model.GetBlock(l)!, Param); owned.Add(_blocks[l]); }
             _embedding = DeviceBuffer.From(device, model.EmbeddingWeight); owned.Add(_embedding);
+            // An untied model (Qwen2.5-7B) projects through its own head, as the CPU engine does.
+            if (model.LmHead is { } lmHead) { _lmHead = DeviceBuffer.From(device, lmHead); owned.Add(_lmHead); }
+            _head = _lmHead ?? _embedding;
             _finalNormW = DeviceBuffer.From(device, model.FinalNorm.NormWeight); owned.Add(_finalNormW);
             if (model.GetBlock(0)!.Attention.PositionalEncoder is RoPE rope)
             {
@@ -254,7 +258,7 @@ public sealed class GpuBackpropEngine : ITrainingEngine
         k.RmsNormFwd(finalNormed, finalRInv, x, _finalNormW.Tensor, _cfg.NormEps);
         _prof.Mark("fwd/final-norm");
         var logits = _arena.Rent(m, _cfg.VocabSize);
-        _dev.Gemm(logits, finalNormed, _embedding.Tensor, m, _cfg.VocabSize, H, saI: H, saK: 1, sbK: 1, sbJ: H);   // logits = n·Eᵀ, E [V,H]
+        _dev.Gemm(logits, finalNormed, _head.Tensor, m, _cfg.VocabSize, H, saI: H, saK: 1, sbK: 1, sbJ: H);   // logits = n·Eᵀ, E [V,H]
         _prof.Mark("fwd/lm-head");
         return logits;
     }
@@ -334,7 +338,7 @@ public sealed class GpuBackpropEngine : ITrainingEngine
 
         // Head (frozen, weight-tied): dN = dLogits · E, then the final norm.
         var dN = _arena.Rent(m, H);
-        _dev.Gemm(dN, logits, _embedding.Tensor, m, H, V, saI: V, saK: 1, sbK: H, sbJ: 1);
+        _dev.Gemm(dN, logits, _head.Tensor, m, H, V, saI: V, saK: 1, sbK: H, sbJ: 1);
         _prof.Mark("bwd/lm-head");
         var dX = _arena.Rent(m, H);
         k.RmsNormBwd(dX, dN, finalIn, finalRInv, _finalNormW.Tensor);
@@ -401,6 +405,6 @@ public sealed class GpuBackpropEngine : ITrainingEngine
         if (_disposed) return;
         _disposed = true;
         foreach (var b in _blocks) b.Dispose();
-        _embedding.Dispose(); _finalNormW.Dispose(); _cos?.Dispose(); _sin?.Dispose(); _arena.Dispose();
+        _embedding.Dispose(); _lmHead?.Dispose(); _finalNormW.Dispose(); _cos?.Dispose(); _sin?.Dispose(); _arena.Dispose();
     }
 }

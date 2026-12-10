@@ -40,6 +40,8 @@ public sealed class BackpropEngine : IDisposable
     private readonly ActivationKind _activation;
     private readonly bool _gemmaScale;
     private bool _disposed;
+    /// <summary>The output head, [V, H]: the model's own when it is untied (Qwen2.5-7B), else the embedding.</summary>
+    private Tensor<float> Head => _model.LmHead ?? _model.EmbeddingWeight;
     private static readonly QuantizationOps _qOps = QuantizationFactory.Create();
 
     /// <param name="model">Training transformer (float layers, weight-tied LM head).</param>
@@ -136,8 +138,8 @@ public sealed class BackpropEngine : IDisposable
         ctx.FinalNormState = finalState;
 
         var logits = _model.QuantAwareTrainingTarget is not null and not QuantDType.F32
-            ? ProjectHeadQuantAware(normed, _model.EmbeddingWeight, M, cfg.VocabSize)
-            : ProjectHead(normed, _model.EmbeddingWeight, M, cfg.VocabSize);
+            ? ProjectHeadQuantAware(normed, Head, M, cfg.VocabSize)
+            : ProjectHead(normed, Head, M, cfg.VocabSize);
         ctx.Logits = logits;
         return logits;
     }
@@ -169,15 +171,16 @@ public sealed class BackpropEngine : IDisposable
         //    shape: 3.1 s for the trainable kernel's dInput+dW vs 0.12 s to
         //    transpose the head plus 1.45 s for the matmul.
         var embParam = TryParam(_model.EmbeddingWeight);
+        var headParam = TryParam(Head);
         using var normedFlat = ctx.FinalNormOut!.Reshape(M, H);
         Tensor<float> dFinalOut;
-        if (embParam is not null)
+        if (headParam is not null)
         {
-            dFinalOut = _mapping.Linear(dLogits, normedFlat, embParam);
+            dFinalOut = _mapping.Linear(dLogits, normedFlat, headParam);
         }
         else
         {
-            using var headT = _model.EmbeddingWeight.Transpose();   // [H, V] = the kernel's [N, K]
+            using var headT = Head.Transpose();   // [H, V] = the kernel's [N, K]
             dFinalOut = new Tensor<float>(M, H);
             _qOps.QuantizedMatMulOpFor(QuantDType.F32)(dLogits.DataPtr, (byte*)headT.DataPtr, dFinalOut.DataPtr, M, V, H);
         }

@@ -69,6 +69,12 @@ attention probs per layer, and it dominates the F32 weights. Measured on a 24 GB
 OOMs (~25 GB arena by the formula), batch 2 x seq 256 fits. Scale batch/seq to the
 card before renting anything.
 
+## Results
+
+- `RESULTS-pizzamind-v1.md`: v1, v2 and v3 (corpus sizes, loss masking, epochs).
+- `RESULTS-pizzamind-v4.md`: the epoch curve and Qwen2.5-1.5B against Qwen2.5-3B on a held-out question set
+  with three distances from the training phrasings. Short version: model size matters more than epochs.
+
 ## Known ceilings
 
 - Loss is computed on assistant tokens only (v3): `train` encodes each doc segment by
